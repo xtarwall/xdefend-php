@@ -2,7 +2,7 @@
   "$schema": "https://github.com/xtarwall/xdefend/blob/main/rules/README.md",
   "format": "xdefend-rules",
   "formatVersion": 1,
-  "xdefendVersion": "0.1.14",
+  "xdefendVersion": "0.1.15",
   "generatedBy": "scripts/export-rules.mjs from rules.js and guard.js (do not edit by hand)",
   "regexDialect": {
     "portable": "JS syntax without flags-dependent classes: \\s \\w \\d and . are explicit classes, ASCII letters of i patterns are [xX] pairs, \\uXXXX is the literal character. $ means end of input only (Python: write \\Z). \\b is the ASCII word boundary. Compile Python with re.ASCII (plus re.IGNORECASE when flags has i, so backreferences fold ASCII case); Go with no flags.",
@@ -98,6 +98,14 @@
     },
     {
       "order": 8,
+      "id": "xss.stored-script",
+      "family": "injection",
+      "title": "a stored script tag or inline event handler in a request body (reported by default; a route may opt in to refuse it)",
+      "consoleToggle": false,
+      "procedure": "storedScript || xssUnit on every string value of the parsed body (bodyObj walked whole, else the body text parsed as JSON only when it was read whole). Report only (soft) unless the request path is in xssStoredRefuseRoutes."
+    },
+    {
+      "order": 9,
       "id": "authz.jwt-alg-none",
       "family": "authz",
       "title": "a bearer token whose header declares alg \"none\" (an unsigned token)",
@@ -105,7 +113,7 @@
       "procedure": "the authorization header: bearerPrefix, jwtSegment, length cap, forgiving base64 (atob) to a latin-1 string, jwtAlgNone or JSON alg == none"
     },
     {
-      "order": 9,
+      "order": 10,
       "id": "encoding.overlong",
       "family": "injection",
       "title": "an overlong UTF-8 or %u00XX percent-encoding in the URL (no browser produces one)",
@@ -113,15 +121,15 @@
       "procedure": "context.malformed (overlong on the raw path or raw query)"
     },
     {
-      "order": 10,
+      "order": 11,
       "id": "money.negative-amount",
       "family": "business-logic",
-      "title": "a negative amount, price, quantity or total (disable it if your API takes signed adjustments)",
+      "title": "a negative amount, price, quantity, total or tip (disable it if your API takes signed adjustments)",
       "consoleToggle": true,
-      "procedure": "moneyNegativeBody on body || moneyNegativeQuery on query"
+      "procedure": "refused = moneyNegativeBody on body || moneyNegativeQuery on query. reported = moneyReportBody on body || any query param whose value matches moneyReportValue and whose whole key matches moneyReportKey. The rule matches on either; it is report only (soft) when not refused."
     },
     {
-      "order": 11,
+      "order": 12,
       "id": "probe.scanner-ua",
       "family": "data-exposure",
       "title": "the user agent of a well-known automated vulnerability scanner",
@@ -167,6 +175,12 @@
       "portable": "<[\\x09-\\x0d    -     　﻿]*[sS][cC][rR][iI][pP][tT]\\b|(?:^|[&=])[\\x09-\\x0d    -     　﻿]*[jJ][aA][vV][aA][sS][cC][rR][iI][pP][tT]:",
       "re2": true
     },
+    "storedScript": {
+      "js": "<\\s*script\\b",
+      "flags": "i",
+      "portable": "<[\\x09-\\x0d    -     　﻿]*[sS][cC][rR][iI][pP][tT]\\b",
+      "re2": true
+    },
     "bearerPrefix": {
       "js": "^bearer\\s+",
       "flags": "i",
@@ -189,6 +203,24 @@
       "js": "(?:^|&)(?:amount|price|quantity|qty|total)=-\\s*\\d",
       "flags": "i",
       "portable": "(?:^|&)(?:[aA][mM][oO][uU][nN][tT]|[pP][rR][iI][cC][eE]|[qQ][uU][aA][nN][tT][iI][tT][yY]|[qQ][tT][yY]|[tT][oO][tT][aA][lL])=-[\\x09-\\x0d    -     　﻿]*[0-9]",
+      "re2": true
+    },
+    "moneyReportBody": {
+      "js": "\"(?:tip|gratuity)\"\\s*:\\s*(?:\\[\\s*(?:(?:\"(?:[^\"\\\\]|\\\\[\\s\\S])*\"|[^\"\\[\\]{},\\s]+)\\s*,\\s*)*)?(?:-[0-9][0-9.]*(?:[eE][+-]?[0-9]+)?\\s*[,}\\]]|\"(?:\\s|\\\\[tnrf])*-[0-9][0-9.]*(?:[eE][+-]?[0-9]+)?(?:\\s|\\\\[tnrf])*\")",
+      "flags": "i",
+      "portable": "\"(?:[tT][iI][pP]|[gG][rR][aA][tT][uU][iI][tT][yY])\"[\\x09-\\x0d    -     　﻿]*:[\\x09-\\x0d    -     　﻿]*(?:\\[[\\x09-\\x0d    -     　﻿]*(?:(?:\"(?:[^\"\\\\]|\\\\[\\d\\D])*\"|[^\\x09-\\x0d \",\\[\\]{}   -     　﻿]+)[\\x09-\\x0d    -     　﻿]*,[\\x09-\\x0d    -     　﻿]*)*)?(?:-[0-9][.0-9]*(?:[Ee][+\\-]?[0-9]+)?[\\x09-\\x0d    -     　﻿]*[,\\]}]|\"(?:[\\x09-\\x0d    -     　﻿]|\\\\[FNRTfnrt])*-[0-9][.0-9]*(?:[Ee][+\\-]?[0-9]+)?(?:[\\x09-\\x0d    -     　﻿]|\\\\[FNRTfnrt])*\")",
+      "re2": true
+    },
+    "moneyReportKey": {
+      "js": "^(?:tip|gratuity)$",
+      "flags": "i",
+      "portable": "^(?:[tT][iI][pP]|[gG][rR][aA][tT][uU][iI][tT][yY])$",
+      "re2": true
+    },
+    "moneyReportValue": {
+      "js": "^\\s*\"?-[0-9][0-9.]*(?:[eE][+-]?[0-9]+)?\"?\\s*$",
+      "flags": "",
+      "portable": "^[\\x09-\\x0d    -     　﻿]*\"?-[0-9][.0-9]*(?:[Ee][+\\-]?[0-9]+)?\"?[\\x09-\\x0d    -     　﻿]*$",
       "re2": true
     },
     "scannerUa": {

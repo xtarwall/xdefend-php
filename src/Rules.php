@@ -90,7 +90,7 @@ final class Rules
     }
 
     private const KNOWN = ['probe.secret-file', 'sqli.tautology', 'sqli.union-select', 'sqli.stacked-query', 'sqli.time-delay',
-        'traversal.parent-dir', 'ssrf.metadata-host', 'xss.script-tag', 'authz.jwt-alg-none', 'encoding.overlong',
+        'traversal.parent-dir', 'ssrf.metadata-host', 'xss.script-tag', 'xss.stored-script', 'authz.jwt-alg-none', 'encoding.overlong',
         'money.negative-amount', 'probe.scanner-ua'];
 
     /** the portable dialect as a PCRE pattern */
@@ -969,6 +969,69 @@ final class Rules
         }
     }
 
+    // ---- the stored-XSS rule's body walk (rules.js storedScriptScan) ------------------------------------
+    /** the body-string signature: a <script tag OR an inline event handler (the shared xssUnit tokenizer / backstop);
+     *  NO javascript: branch (free text like "JavaScript: The Good Parts" must not fire). */
+    private static function storedScriptSig(string $s): bool
+    {
+        return self::test('storedScript', $s) || self::xssUnit($s);
+    }
+
+    /** does any string value in a parsed body carry the signature? Iterative; object cycles skipped. */
+    private static function storedScriptWalk($root): bool
+    {
+        $seen = [];
+        $stack = [$root];
+        while ($stack) {
+            $v = array_pop($stack);
+            if (is_string($v)) {
+                if (self::storedScriptSig($v)) {
+                    return true;
+                }
+            } elseif (Js::isList($v)) {
+                foreach ($v as $x) {
+                    $stack[] = $x;
+                }
+            } elseif (Js::isContainer($v)) {
+                // a parsed request body is a tree; an object handed to decide() may hold itself
+                if (is_object($v)) {
+                    $oid = spl_object_id($v);
+                    if (isset($seen[$oid])) {
+                        continue;
+                    }
+                    $seen[$oid] = true;
+                }
+                foreach (Js::entries($v) as [, $x]) {
+                    $stack[] = $x;
+                }
+            }
+        }
+        return false;
+    }
+
+    /** the stored-XSS verdict for a request. A body the app parsed into a container (bodyObj) is walked whole; otherwise
+     *  the body TEXT is JSON-parsed ONLY when it was read whole (not truncated). */
+    public static function storedScriptScan(RequestContext $c): bool
+    {
+        if (Js::isContainer($c->bodyObj) || Js::isList($c->bodyObj)) {
+            return self::storedScriptWalk($c->bodyObj);
+        }
+        if ($c->body !== '' && !$c->truncated) {
+            [$ok, $doc] = Js::jsonParse($c->body);
+            if ($ok) {
+                return self::storedScriptWalk($doc);
+            }
+        }
+        return false;
+    }
+
+    /** is this rule's match report only? Reported in both modes, never refused, and any other matching rule wins. */
+    public static function soft(string $id, RequestContext $c): bool
+    {
+        return ($id === 'xss.stored-script' && $c->xssRefuseRoute !== true)
+            || ($id === 'money.negative-amount' && !self::moneyRefused($c));
+    }
+
     private static function ssrfUnits(RequestContext $c): array
     {
         $units = [$c->path];
@@ -1092,6 +1155,40 @@ final class Rules
         return function_exists('mb_strtolower') ? mb_strtolower($s, 'UTF-8') : Js::lower($s);
     }
 
+    /** run a report-only check: a regex engine limit on a very large text is no match, never a refusal (a check that
+     *  refuses, $strict, keeps the error, and the guard then refuses the request) */
+    private static function reported(callable $check, bool $strict = false): bool
+    {
+        try {
+            return $check();
+        } catch (\Throwable $e) {
+            if ($strict) {
+                throw $e;
+            }
+            return false;
+        }
+    }
+
+    /** the part of money.negative-amount that refuses in block mode */
+    private static function moneyRefused(RequestContext $c): bool
+    {
+        return self::test('moneyNegativeBody', $c->body) || self::test('moneyNegativeQuery', $c->query);
+    }
+
+    /** the report-only part (rules.js moneyReported): a tip or gratuity */
+    private static function moneyReported(RequestContext $c): bool
+    {
+        if (self::test('moneyReportBody', $c->body)) {
+            return true;
+        }
+        foreach ($c->params as [$k, $v]) {
+            if ($v !== null && self::test('moneyReportValue', $v) && self::test('moneyReportKey', $k)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private static function secretPath(string $p): bool
     {
         $twice = Js::lenientDecode($p);
@@ -1164,7 +1261,9 @@ final class Rules
                         $st = 4;
                         continue 2;
                     }
-                    if (self::m($handler, $s, $m, 0, $i)) {
+                    // an event-handler attribute starts with "on", so only run the (\G-anchored) handler
+                    // regex when the current byte is 'o'/'O'. This keeps `<a <a <a ...` linear instead of quadratic.
+                    if (($ch | 0x20) === 111 && self::m($handler, $s, $m, 0, $i)) {
                         return true;
                     }
                     $st = 3;
@@ -1189,7 +1288,8 @@ final class Rules
                     } elseif ($ch === 62) {
                         $st = 0;
                     } else {
-                        if (self::m($handler, $s, $m, 0, $i)) {
+                        // only run the \G-anchored handler regex when the byte is 'o'/'O' (an "on..." attr)
+                        if (($ch | 0x20) === 111 && self::m($handler, $s, $m, 0, $i)) {
                             return true;
                         }
                         $st = 3;
@@ -1355,12 +1455,14 @@ final class Rules
                     }
                 }
                 return false;
+            case 'xss.stored-script':
+                return self::reported(static fn (): bool => self::storedScriptScan($c), $c->xssRefuseRoute === true);
             case 'authz.jwt-alg-none':
                 return self::jwtAlgNone($c);
             case 'encoding.overlong':
                 return $c->malformed;
             case 'money.negative-amount':
-                return self::test('moneyNegativeBody', $c->body) || self::test('moneyNegativeQuery', $c->query);
+                return self::moneyRefused($c) || self::reported(static fn (): bool => self::moneyReported($c));
             case 'probe.scanner-ua':
                 return self::test('scannerUa', $c->header('user-agent'));
         }
@@ -1417,13 +1519,17 @@ final class Rules
         $rawQuery = Js::slice($q !== false ? substr($raw, $q + 1) : '', self::$C['queryMax']);
         $body = '';
         $bodyObj = null;
+        $truncated = false;
         $b = $info['body'] ?? null;
         if ($inspectBody && $b !== null) {
             if (is_string($b)) {
                 $body = $whole ? $b : Js::slice($b, $max);
+                $truncated = !$whole && strlen($body) < strlen($b);
             } elseif (Js::isContainer($b)) {
                 $bodyObj = $b;
-                $body = $whole ? Js::stringify($b) : Js::slice(Js::stringify($b), $max);
+                $full = Js::stringify($b);
+                $body = $whole ? $full : Js::slice($full, $max);
+                $truncated = !$whole && strlen($body) < strlen($full);
             }
         }
         $rawParts = $rawQuery === '' ? [] : explode('&', $rawQuery);
@@ -1456,17 +1562,25 @@ final class Rules
         $c->headers = is_array($hd) ? $hd : null;
         $c->body = $body;
         $c->bodyObj = $bodyObj;
+        $c->truncated = $truncated;
         return $c;
     }
 
     /** the first rule (of `ids`, in match order) the request matches, or null */
     public static function match(RequestContext $c, ?array $ids = null): ?string
     {
+        // a report-only match never ends the scan: the first hard match wins, and the first report-only one is the
+        // answer only when no hard rule matches
+        $soft = null;
         foreach ($ids ?? self::$IDS as $id) {
-            if (self::fires($id, $c)) {
+            if (!self::fires($id, $c)) {
+                continue;
+            }
+            if (!self::soft($id, $c)) {
                 return $id;
             }
+            $soft ??= $id;
         }
-        return null;
+        return $soft;
     }
 }

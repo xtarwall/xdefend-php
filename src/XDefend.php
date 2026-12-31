@@ -25,7 +25,7 @@ final class XDefend
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
         'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'failClosedUnknownLength', 'hints', 'now', 'onError',
         'onEvent', 'eventIdentity', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain', 'reporter',
-        'identityList', 'quarantine', 'quarantineIdentity'];
+        'identityList', 'quarantine', 'quarantineIdentity', 'xssStoredRefuseRoutes'];
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
     // async/threads, so identityOf is called synchronously and this is accepted for PARITY only (clamped, never raced).
     private const IDENTITY_TIMEOUT_MS = ['default' => 50, 'min' => 1, 'max' => 5000];
@@ -151,6 +151,10 @@ final class XDefend
     private array $consoleBlocks = [];
     private bool $slamOn = false;
     private bool $slamCase = false;
+    /** @var list<string>|null the xss.stored-script per-route opt-in: request paths where a stored-script hit is refused */
+    private ?array $xssRefuseRoutes = null;
+    /** @var array<string,true>|null the same routes canonicalised with the slam case fold (built once slamCase is known) */
+    private ?array $xssRefuseRoutesCanon = null;
     /** @var array<string,true> */
     private array $slamSeen = [];
     /** @var array<string,true> */
@@ -248,6 +252,14 @@ final class XDefend
         $this->hints = ($o['hints'] ?? null) !== false;
         $off = array_map('strval', (array) ($o['disable'] ?? []));
         $this->rules = array_values(array_filter(Rules::$IDS, static fn ($id) => !in_array($id, $off, true)));
+        // xss.stored-script per-route opt-in (default none): request paths where a stored-script hit is refused in block mode
+        $xrr = $o['xssStoredRefuseRoutes'] ?? null;
+        if ($xrr !== null) {
+            if (!is_array($xrr) || array_filter($xrr, static fn ($p) => !is_string($p) || !str_starts_with($p, '/')) !== []) {
+                throw new \InvalidArgumentException('live guard: xssStoredRefuseRoutes must be an array of request paths starting with "/"');
+            }
+            $this->xssRefuseRoutes = array_values($xrr);
+        }
         $this->uninspectableOn = !in_array(Rules::UNINSPECTABLE, $off, true);
         $this->tooLargeOn = !in_array(Rules::TOO_LARGE, $off, true);
         $this->encodingOn = !in_array(Rules::ENCODING, $off, true);
@@ -1930,6 +1942,14 @@ final class XDefend
         $this->slamOn = is_array($trap) && ($trap['slam'] ?? null) === true;
         $cs = is_array($trap) ? ($trap['caseSensitivePaths'] ?? $trap['case_sensitive_paths'] ?? null) : null;
         $this->slamCase = $cs === true;
+        // canonicalise the xss-stored-refuse routes with the SAME helper and case fold the slam gate uses, so a trailing
+        // / duplicate slash, dot segment, ';params' or (default) case cannot slip the opt-in
+        if ($this->xssRefuseRoutes !== null) {
+            $this->xssRefuseRoutesCanon = [];
+            foreach ($this->xssRefuseRoutes as $p) {
+                $this->xssRefuseRoutesCanon[Slam::canonPath($p, $this->slamCase)] = true;
+            }
+        }
         if ($reporter === null) {
             return;
         }
@@ -2567,26 +2587,77 @@ final class XDefend
     }
 
     /** the first rule of $ids the request matches: each adapter body view whole and on its own, then the rest */
-    private function matchInfo(array $info, bool $ib, array $ids): ?string
+    /** build a context and stamp the xss.stored-script per-route opt-in (canonical path in the configured set) */
+    private function ctxFor(array $info, bool $ib, bool $whole = false): RequestContext
     {
+        $c = Rules::requestContext($info, $ib, $this->maxBody, $whole);
+        $c->xssRefuseRoute = $this->xssRefuseRoutesCanon !== null
+            && isset($this->xssRefuseRoutesCanon[Slam::canonPath($c->path, $this->slamCase)]);
+        return $c;
+    }
+
+    /**
+     * The first matching rule id, or null. $ctxOut receives the context the match came from (for the stored-XSS
+     * report-only re-check), kept LOCAL to the caller — never an instance field (a guard object reused across requests
+     * must not carry one request's context into another's verdict).
+     */
+    private function matchInfo(array $info, bool $ib, array $ids, ?RequestContext &$ctxOut = null): ?string
+    {
+        $ctxOut = null;
         if (!$ids) {
             return null;
         }
         $views = $ib ? ($info['views'] ?? null) : null;
         if (is_array($views) && $views) {
+            // the first HARD match decides; a report-only one never ends the view loop: a later view (a different decoding
+            // of the same body) may match a hard rule. The first report-only match and its context are kept.
+            $softR = null;
+            $softC = null;
             foreach ($views as $v) {
                 $one = $info;
                 $one['body'] = $v;
-                $r = Rules::match(Rules::requestContext($one, true, $this->maxBody, true), $ids);
-                if ($r) {
-                    return $r;
+                $c = $this->ctxFor($one, true, true);
+                $r = Rules::match($c, $ids);
+                if ($r === null) {
+                    continue;
                 }
+                if (Rules::soft($r, $c)) {
+                    if ($softR === null) {
+                        $softR = $r;
+                        $softC = $c;
+                    }
+                    continue;
+                }
+                $ctxOut = $c;
+                return $r;
             }
             $one = $info;
             unset($one['body']);
-            return Rules::match(Rules::requestContext($one, false, $this->maxBody), $ids);
+            $c = $this->ctxFor($one, false);
+            $r = Rules::match($c, $ids);
+            if ($r !== null) {
+                if (Rules::soft($r, $c)) {
+                    if ($softR === null) {
+                        $softR = $r;
+                        $softC = $c;
+                    }
+                } else {
+                    $ctxOut = $c;
+                    return $r;
+                }
+            }
+            if ($softR !== null) {
+                $ctxOut = $softC;
+                return $softR;
+            }
+            return null;
         }
-        return Rules::match(Rules::requestContext($info, $ib, $this->maxBody), $ids);
+        $c = $this->ctxFor($info, $ib);
+        $r = Rules::match($c, $ids);
+        if ($r) {
+            $ctxOut = $c;
+        }
+        return $r;
     }
 
     // ---- the decision ------------------------------------------------------------------------------------------
@@ -2722,13 +2793,20 @@ final class XDefend
             }
             $r = null;
             $forced = false;
+            $mctx = null; // the context the decisive match came from, kept LOCAL (never an instance field: no cross-request race)
             try {
                 if ($forcedRules) {
-                    $r = $this->matchInfo($mi, $ib, $forcedRules);
-                    $forced = $r !== null;
+                    $r = $this->matchInfo($mi, $ib, $forcedRules, $mctx);
+                    // a REPORT-only match in the slam (forced) pass is dropped: the full pass finds it again, and any hard
+                    // rule there wins. Only a HARD slammed match sets $forced.
+                    if ($r !== null && $mctx !== null && Rules::soft($r, $mctx)) {
+                        $r = null;
+                    } else {
+                        $forced = $r !== null;
+                    }
                 }
                 if (!$r) {
-                    $r = $this->matchInfo($mi, $ib, $rules);
+                    $r = $this->matchInfo($mi, $ib, $rules, $mctx);
                 }
             } catch (\Throwable $e) {
                 // any engine error on request input (PCRE limit, a key PHP cannot hold, a TypeError): never a pass
@@ -2760,6 +2838,13 @@ final class XDefend
                     $ur = Rules::UNSCANNED; // strict uploads: a part the guard could not fully inspect (403 in block mode)
                 }
             }
+            // a REPORT-only match is reported in BOTH modes and never refused, unless the body itself is answered below:
+            // then that is the decision. $mctx is the context $r matched on (LOCAL).
+            $reportOnly = $r !== null && $mctx !== null && Rules::soft($r, $mctx);
+            if ($reportOnly && ($bodyCut || $ur !== null)) {
+                $r = null;
+                $reportOnly = false;
+            }
             if (!$r && $ur !== null) {
                 $r = $ur;
                 $forced = $forcedBody; // a slammed body-reading rule refuses it in observe mode too
@@ -2774,8 +2859,8 @@ final class XDefend
                 return ['respond' => null, 'rule' => null];
             }
             // an observe-only match of another rule never skips the body refusal a slammed body-reading rule forces
-            $bodyRefused = $forcedBody && !$forced && $r !== $ur && ($ur !== null || $bodyCut);
-            $action = ($blocking || $forced) ? 'blocked' : 'observed';
+            $bodyRefused = !$reportOnly && $forcedBody && !$forced && $r !== $ur && ($ur !== null || $bodyCut);
+            $action = ($blocking || $forced) && !$reportOnly ? 'blocked' : 'observed';
             if ($this->hints && $this->reporter === null && !self::$hinted) {
                 self::hintOnce($r, $action);
             }
@@ -2792,6 +2877,9 @@ final class XDefend
             if ($forced || $bodyRefused) {
                 $refusal = ($ur !== null && ($bodyRefused || $r === $ur)) ? (self::UNREAD_RESPONSES[$ur] ?? null) : null;
                 return ['respond' => $refusal ?? self::resp($resp['blocked']), 'rule' => $r];
+            }
+            if ($reportOnly) {
+                return ['respond' => null, 'rule' => $r];
             }
             if (!$blocking) {
                 return ['respond' => null, 'rule' => $r];
