@@ -34,6 +34,9 @@ final class Globals
             return self::$last = $prev;
         }
         $pass = ['respond' => null, 'rule' => null];
+        if (is_array($guard)) {
+            XDefend::internalErrorOption($guard['onInternalError'] ?? null); // a wrong value stops here, never a silent pass
+        }
         try {
             $g = $guard instanceof XDefend ? $guard : XDefend::create(is_array($guard) ? $guard : []);
         } catch (\Throwable $e) {
@@ -87,7 +90,7 @@ final class Globals
     public static function failInfo($method, $url): array
     {
         return ['method' => is_string($method) && $method !== '' ? $method : 'GET', 'url' => is_string($url) && $url !== '' ? Js::latin1($url) : '/',
-            'headers' => [], 'ip' => null, 'uninspectable' => true, 'requestUnread' => true];
+            'headers' => [], 'ip' => null, 'uninspectable' => true, 'readFailed' => true, 'requestUnread' => true];
     }
 
     /**
@@ -243,9 +246,10 @@ final class Globals
         try {
             return self::withBody($g, $info, $headers, $post, $files, $openInput, $noBody);
         } catch (\Throwable $e) {
-            // a throw while reading the body (a key PHP cannot hold, a broken stream, a parser error): never a pass
+            // a throw while reading the body (a broken stream, a parser error): never a pass
             $g->onError($e);
             $info['uninspectable'] = true;
+            $info['readFailed'] = true; // XDefend::decide applies onInternalError to it
             return $info;
         }
     }
@@ -450,6 +454,9 @@ final class Globals
         }
         if (($d = $env('XDEFEND_DISABLE')) !== null) {
             $o['disable'] = array_values(array_filter(array_map('trim', explode(',', $d))));
+        }
+        if (($e = $env('XDEFEND_ON_INTERNAL_ERROR')) !== null) {
+            $o['onInternalError'] = Js::lower(trim($e)); // guard() stops on anything but allow / refuse
         }
         if (($h = $env('XDEFEND_HINTS')) !== null) {
             $o['hints'] = !in_array(Js::lower(trim($h)), ['0', 'false', 'off', 'no'], true);

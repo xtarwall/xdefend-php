@@ -10,8 +10,8 @@ namespace XDefend;
  * XDefend::create(['mode' => 'block'])->decide($info) checks one request against the rules in your own process. In
  * "observe" mode (the default) a match lets the request through and records the rule; in "block" mode it is answered
  * 403, a source that keeps matching gets 429 for a while, and a source that touched one of your decoys gets 403 for
- * blockSeconds. Any error inside the guard lets the request through (fail open; onError is told), except a regex
- * engine error on request input, which is answered as body.uninspectable (never a silent pass).
+ * blockSeconds. An error inside the guard is body.uninspectable: 403 in block mode, reported in observe mode (onError is
+ * told); onInternalError => 'allow' lets the request through instead.
  *
  * The 429 / decoy-block tables live in this object. Under PHP-FPM, mod_php, CGI or `php -S` every request starts with
  * fresh state, so there they are also kept in a shared store (SharedState: a locked file, APCu by opt-in; option
@@ -23,7 +23,7 @@ final class XDefend
     public const MAX_UPLOAD = 25 * 1024 * 1024;
     private const CONSOLE_OPTIONS = ['consoleUrl', 'orgId', 'tripKey', 'fetch'];
     private const KNOWN = ['mode', 'allowBlock', 'disable', 'decoys', 'blockSeconds', 'rateLimit', 'inspectBody', 'maxBody', 'maxRead',
-        'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'failClosedUnknownLength', 'hints', 'now', 'onError',
+        'maxUpload', 'ipOf', 'proxyHops', 'maxSources', 'strictUploads', 'failClosedUnknownLength', 'onInternalError', 'hints', 'now', 'onError',
         'onEvent', 'eventIdentity', 'denyList', 'identityOf', 'identityTimeoutMs', 'responseTripwire', 'sharedState', 'trap', 'contain', 'reporter',
         'identityList', 'quarantine', 'quarantineIdentity', 'xssStoredRefuseRoutes'];
     // identityOf's result is bounded by this many ms in the async ports (guard.js IDENTITY_TIMEOUT_MS). PHP has no
@@ -180,6 +180,7 @@ final class XDefend
     private bool $unscannedOn;
     private bool $strictUploads;
     private bool $failClosedUnknownLength;
+    private ?string $onInternalError; // 'allow', 'refuse' or null (not set)
     private ?DecoyGuard $decoys;
     private float $blockMs;
     private ?array $rl;
@@ -230,6 +231,25 @@ final class XDefend
     private $quarantineIdentity = null;
     private float $identityTimeoutMs;
 
+    /**
+     * the onInternalError option: what happens to a request the guard itself fails on. 'allow' lets it through, 'refuse'
+     * answers the normal 403 in block mode, also with body.uninspectable disabled; null (not set) = refuse while
+     * body.uninspectable is on. Observe mode never refuses. Any other value throws.
+     */
+    public static function internalErrorOption($v): ?string
+    {
+        if ($v !== null && $v !== 'allow' && $v !== 'refuse') {
+            throw new \InvalidArgumentException('live guard: onInternalError must be "allow" or "refuse"');
+        }
+        return $v;
+    }
+
+    /** whether a request the guard fails on is body.uninspectable (else it goes through) */
+    private function refusesErrors(): bool
+    {
+        return $this->onInternalError === 'refuse' || ($this->onInternalError === null && $this->uninspectableOn);
+    }
+
     public static function create(#[\SensitiveParameter] array $options = []): self
     {
         return new self($options);
@@ -267,6 +287,7 @@ final class XDefend
         $this->strictUploads = ($o['strictUploads'] ?? null) === true; // opt-in, default off
         // opt-in, default off (0.1.10 item 21): under a slammed body-reading rule, a body of unknown length is unread
         $this->failClosedUnknownLength = ($o['failClosedUnknownLength'] ?? null) === true;
+        $this->onInternalError = self::internalErrorOption($o['onInternalError'] ?? null);
         $d = $o['decoys'] ?? null;
         $this->decoys = $d instanceof DecoyGuard ? $d : (is_array($d) ? new DecoyGuard($d) : null);
         $this->blockMs = self::clamp($o['blockSeconds'] ?? null, $g['blockSeconds']) * 1000;
@@ -2543,6 +2564,17 @@ final class XDefend
         }
     }
 
+    /** a JSON body (or body view) with a key that starts with "\0" */
+    private static function nulKeyBody(array $info): bool
+    {
+        foreach ([$info['body'] ?? null, ...array_values(is_array($info['views'] ?? null) ? $info['views'] : [])] as $b) {
+            if (is_string($b) && Js::jsonNulKey($b)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     private function bodyCut(array $info): bool
     {
         if (is_array($info['views'] ?? null) && $info['views']) {
@@ -2675,6 +2707,11 @@ final class XDefend
         $ip = null; // known to failClosed once read (it counts a refusal toward the rate limit in block mode)
         try {
             $resp = Rules::$SPEC['guard']['responses'];
+            if ($this->onInternalError === 'allow' && !empty($info['readFailed'])) {
+                // reading the request threw: let through (a slammed body rule still counts the body as unread)
+                unset($info['uninspectable']);
+                $info['bodyUnread'] = true;
+            }
             $ip = $this->blockSource($info);
             if ($this->proxyTrust($info) === 'catchAll' && self::proxied($info)) {
                 $this->reportOnce(self::MSG_CATCH_ALL); // on the first such request, not only at a decoy or a match
@@ -2809,7 +2846,7 @@ final class XDefend
                     $r = $this->matchInfo($mi, $ib, $rules, $mctx);
                 }
             } catch (\Throwable $e) {
-                // any engine error on request input (PCRE limit, a key PHP cannot hold, a TypeError): never a pass
+                // any engine error on request input (PCRE limit, a TypeError): never a pass
                 $this->onError($e);
                 if ($this->slamCovered) {
                     // a slammed rule covers this request: 403 whatever the toggles and the mode (a slam only denies more).
@@ -2819,16 +2856,21 @@ final class XDefend
                     $this->countRefusal($ip, $info);
                     return ['respond' => self::resp($resp['blocked']), 'rule' => Rules::UNINSPECTABLE];
                 }
-                $r = $this->uninspectableOn ? Rules::UNINSPECTABLE : null;
+                $r = $this->refusesErrors() ? Rules::UNINSPECTABLE : null;
                 $forced = $forcedBody && $r !== null;
             }
-            if (!$r && $decoyFailed && $this->uninspectableOn) {
+            if (!$r && $decoyFailed && $this->refusesErrors()) {
                 $r = Rules::UNINSPECTABLE;
             }
             $ur = null;
-            if ($ib) {
+            if (!empty($info['requestUnread']) && $this->onInternalError === 'refuse') {
+                $ur = Rules::UNINSPECTABLE; // not even the headers were read: refused whatever inspectBody is
+            } elseif ($ib) {
                 $unread = $info['unread'] ?? null;
-                if ($this->uninspectableOn && !empty($info['uninspectable'])) {
+                if (($this->uninspectableOn || (!empty($info['readFailed']) && $this->refusesErrors())) && !empty($info['uninspectable'])) {
+                    $ur = Rules::UNINSPECTABLE;
+                } elseif ($this->uninspectableOn && self::nulKeyBody($info)) {
+                    // the rules read such a body (above), but PHP code may not: a verdict on the request, not an error
                     $ur = Rules::UNINSPECTABLE;
                 } elseif ($unread === 'too-large' && $this->tooLargeOn) {
                     $ur = Rules::TOO_LARGE;
@@ -2920,7 +2962,7 @@ final class XDefend
             $this->countRefusal($ip, $info);
             return ['respond' => ['status' => 403, 'text' => 'Forbidden'], 'rule' => Rules::UNINSPECTABLE];
         }
-        if (!$this->uninspectableOn) {
+        if (!$this->refusesErrors()) {
             return ['respond' => null, 'rule' => null];
         }
         try {

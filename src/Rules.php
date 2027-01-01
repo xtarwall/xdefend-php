@@ -1175,14 +1175,15 @@ final class Rules
         return self::test('moneyNegativeBody', $c->body) || self::test('moneyNegativeQuery', $c->query);
     }
 
-    /** the report-only part (rules.js moneyReported): a tip or gratuity */
+    /** the report-only part (rules.js moneyReported): a tip, gratuity or seats */
     private static function moneyReported(RequestContext $c): bool
     {
         if (self::test('moneyReportBody', $c->body)) {
             return true;
         }
         foreach ($c->params as [$k, $v]) {
-            if ($v !== null && self::test('moneyReportValue', $v) && self::test('moneyReportKey', $k)) {
+            if ($v !== null && ((self::test('moneyReportValue', $v) && self::test('moneyReportKey', $k))
+                || (self::test('moneyReportSeatsValue', $v) && self::test('moneyReportSeatsKey', $k)))) {
                 return true;
             }
         }

@@ -3,7 +3,7 @@
 // XDefend for any PHP app with zero code change: one php.ini (or .user.ini / pool) line
 //     auto_prepend_file = /path/to/vendor/xtarwall/xdefend/prepend.php
 // Options come from the environment: XDEFEND_MODE=block (default observe), XDEFEND_DISABLE=rule.a,rule.b,
-// XDEFEND_HINTS=0, XDEFEND_PROXY_HOPS=1, XDEFEND_MAX_READ, XDEFEND_MAX_UPLOAD, and the response tripwire (off unless
+// XDEFEND_ON_INTERNAL_ERROR=allow|refuse (anything else stops with an error), XDEFEND_HINTS=0, XDEFEND_PROXY_HOPS=1, XDEFEND_MAX_READ, XDEFEND_MAX_UPLOAD, and the response tripwire (off unless
 // markers are set; never logged): XDEFEND_TRIPWIRE_MARKERS=a,b (comma-separated) or XDEFEND_TRIPWIRE_MARKERS_FILE=/path
 // (one per line), XDEFEND_TRIPWIRE_MAX_SCAN=65536, and decoy routes: XDEFEND_DECOYS=/admin-old,/wp-login.php (exact
 // paths, comma-separated; a touch answers 404 and, with the shared store, the source's next request 403; a bad entry is

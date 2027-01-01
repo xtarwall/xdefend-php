@@ -235,19 +235,65 @@ final class Js
 
     // ---- JSON.parse / JSON.stringify ------------------------------------------------------------------------------
 
-    /** JSON.parse(text): [true, value] (objects as \stdClass, arrays as lists) or [false, null] where JS throws */
+    /**
+     * JSON.parse(text): [true, value] (objects as \stdClass, arrays as lists) or [false, null] where JS throws. A key
+     * that starts with "\0", which a PHP object cannot hold, is read under its propKey() name.
+     */
     public static function jsonParse(string $text): array
     {
         try {
             $v = json_decode($text, false, 10000, JSON_THROW_ON_ERROR);
         } catch (\JsonException $e) {
-            if ($e->getCode() === JSON_ERROR_INVALID_PROPERTY_NAME) {
-                // a key starting with "\0": JS parses it, PHP objects cannot hold it; never read as "not JSON"
-                throw new \UnexpectedValueException('JSON key starting with NUL: uninspectable');
+            if ($e->getCode() !== JSON_ERROR_INVALID_PROPERTY_NAME) {
+                return [false, null];
             }
-            return [false, null];
+            try {
+                $v = json_decode(self::jsonPropKeys($text), false, 10000, JSON_THROW_ON_ERROR);
+            } catch (\JsonException $e2) {
+                return [false, null];
+            }
         }
         return [true, $v];
+    }
+
+    /** true when this JSON text has a key starting with "\0" (PHP cannot decode it to objects, an app may not read it either) */
+    public static function jsonNulKey(string $text): bool
+    {
+        if (strpos($text, '\\u0000') === false) {
+            return false;
+        }
+        json_decode($text, false, 10000);
+        return json_last_error() === JSON_ERROR_INVALID_PROPERTY_NAME;
+    }
+
+    /** JSON text with every key written as propKey() names it. A plain scan: nothing in it can throw */
+    private static function jsonPropKeys(string $text): string
+    {
+        $out = '';
+        $n = strlen($text);
+        $done = 0;
+        for ($i = 0; ($q = strpos($text, '"', $i)) !== false; $i = $end + 1) {
+            $end = $q + 1;
+            while (($end += strcspn($text, '"\\', $end)) < $n && $text[$end] === '\\') {
+                $end += 2;
+                if ($end > $n) {
+                    return $text;
+                }
+            }
+            if ($end >= $n) {
+                return $text; // a string that never ends: not JSON
+            }
+            if (($text[$end + 1 + strspn($text, " \t\r\n", $end + 1)] ?? '') !== ':') {
+                continue; // a value
+            }
+            $head = strtolower(substr($text, $q + 1, 6));
+            $cut = $head === '\\u0000' || $head === '\\u005c' ? 6 : (strncmp($head, '\\\\', 2) === 0 ? 2 : 0);
+            if ($cut > 0) {
+                $out .= substr($text, $done, $q + 1 - $done) . ($head === '\\u0000' ? '\\\\0' : '\\\\\\\\');
+                $done = $q + 1 + $cut;
+            }
+        }
+        return $out . substr($text, $done);
     }
 
     /** true when v is a JS object or array (a \stdClass, or a PHP array) */

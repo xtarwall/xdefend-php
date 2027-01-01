@@ -27,6 +27,7 @@ final class MultipartScan
     private bool $unscanned = false;
     private array $fields = [];
     private array $docs = [];
+    private array $docKeys = [];
     private int $used = 0;
     private int $nfields = 0;
     private int $nfiles = 0;
@@ -266,7 +267,7 @@ final class MultipartScan
                             $texts[] = $x;
                         }
                     } else {
-                        Body::add($this->docs, $x);
+                        Body::add($this->docs, $x, $this->docKeys);
                     }
                 }
                 continue;

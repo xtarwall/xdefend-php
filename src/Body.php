@@ -441,9 +441,18 @@ final class Body
         return 'utf-8';
     }
 
-    private static function addView(array &$views, $v): void
+    /** add a view that is not there yet. $seen: the keys of the views so far */
+    private static function addView(array &$views, $v, ?array &$seen = null): void
     {
         if ($v === null || $v === '' || $v === [] || ($v instanceof \stdClass && !get_object_vars($v))) {
+            return;
+        }
+        if ($seen !== null) {
+            $key = is_string($v) ? 's' . $v : 'j' . Js::stringify($v);
+            if (!isset($seen[$key])) {
+                $seen[$key] = true;
+                $views[] = $v;
+            }
             return;
         }
         foreach ($views as $x) {
@@ -652,6 +661,7 @@ final class Body
         }
         $meta = new \stdClass();
         $views = [];
+        $seen = [];
         $used = 0;
         $tooLarge = false;
         $unscanned = false; // a file part the guard could not fully inspect (opaque binary): strict uploads can refuse it
@@ -712,7 +722,7 @@ final class Body
                 return [null, $tooLarge, $unscanned];
             }
             foreach ($v as $x) {
-                self::addView($views, $x);
+                self::addView($views, $x, $seen);
             }
         }
         array_unshift($views, $meta);
@@ -748,9 +758,10 @@ final class Body
     public static function merge(array ...$lists): array
     {
         $out = [];
+        $seen = [];
         foreach ($lists as $l) {
             foreach ($l as $v) {
-                self::addView($out, $v);
+                self::addView($out, $v, $seen);
             }
         }
         return $out;
@@ -847,9 +858,9 @@ final class Body
     }
 
     /** add a view (dedupe); for MultipartScan */
-    public static function add(array &$views, $v): void
+    public static function add(array &$views, $v, ?array &$seen = null): void
     {
-        self::addView($views, $v);
+        self::addView($views, $v, $seen);
     }
 
     public static function oneTextOf(string $data, array $encs, bool $complete): ?string
